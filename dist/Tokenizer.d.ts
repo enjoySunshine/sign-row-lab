@@ -44,6 +44,8 @@ export default class Tokenizer {
     private index;
     /** The start of the last entity. */
     private entityStart;
+    /** Position in `Sequences.ScoreEntity`, or `-1` when the custom match is inactive. */
+    private scoreIndex;
     /** Some behavior, eg. when decoding entities, is done while we are in another state. This keeps track of the other state type. */
     private baseState;
     /** For special parsing behavior inside of script and style tags. */
@@ -172,6 +174,25 @@ export default class Tokenizer {
     private stateBeforeComment;
     private stateInSpecialComment;
     private startEntity;
+    /**
+     * Continue the custom `&score;` match at the current character.
+     *
+     * Resolves the entity either by emitting `+` when `score;` matched, or by
+     * handing the candidate to the regular decoder on a mismatch. A match
+     * that spans chunk boundaries resumes from the caller on the next chunk.
+     * @param indexInBuffer Index of the current character in the buffer.
+     */
+    private continueScoreEntity;
+    /**
+     * Feed a failed `&score;` candidate to the regular decoder.
+     *
+     * The decoder never saw the characters that matched `score;`, so replay
+     * them together with the remaining input. The matched prefix is exactly
+     * the start of `Sequences.ScoreEntity`, which lets it be rebuilt even
+     * when the match crossed a chunk boundary.
+     * @param indexInBuffer Index of the current (mismatching) character.
+     */
+    private replayEntityAfterScoreMiss;
     private stateInEntity;
     /**
      * Remove data that has already been consumed from the buffer.

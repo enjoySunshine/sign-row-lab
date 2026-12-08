@@ -23,6 +23,7 @@ const enum CharCodes {
     Zero = 0x30, // "0"
     Nine = 0x39, // "9"
     Semi = 0x3b, // ";"
+    Plus = 0x2b, // "+"
     Lt = 0x3c, // "<"
     Eq = 0x3d, // "="
     Gt = 0x3e, // ">"
@@ -161,6 +162,12 @@ const Sequences = {
         0x3c, 0x2f, 0x74, 0x65, 0x78, 0x74, 0x61, 0x72, 0x65, 0x61,
     ]), // `</textarea`
     XmpEnd: new Uint8Array([0x3c, 0x2f, 0x78, 0x6d, 0x70]), // `</xmp`
+    /**
+     * `&score;` is not an HTML named entity, but it is decoded to `+` in
+     * text and RCDATA content. Attributes and raw-text elements keep it
+     * verbatim.
+     */
+    ScoreEntity: new Uint8Array([0x73, 0x63, 0x6f, 0x72, 0x65, 0x3b]), // `score;`
 };
 
 /**
@@ -192,6 +199,8 @@ export default class Tokenizer {
     private index = 0;
     /** The start of the last entity. */
     private entityStart = 0;
+    /** Position in `Sequences.ScoreEntity`, or `-1` when the custom match is inactive. */
+    private scoreIndex = -1;
     /** Some behavior, eg. when decoding entities, is done while we are in another state. This keeps track of the other state type. */
     private baseState = State.Text;
     /** For special parsing behavior inside of script and style tags. */
@@ -845,6 +854,21 @@ export default class Tokenizer {
         this.baseState = this.state;
         this.state = State.InEntity;
         this.entityStart = this.index;
+
+        if (
+            !this.xmlMode &&
+            (this.baseState === State.Text ||
+                (this.baseState === State.InSpecialTag &&
+                    (this.currentSequence === Sequences.TitleEnd ||
+                        this.currentSequence === Sequences.TextareaEnd)))
+        ) {
+            // `&score;` decodes to `+` in text and RCDATA, but not in attributes.
+            this.entityDecoder.startEntity(DecodingMode.Legacy);
+            this.scoreIndex = 0;
+            return;
+        }
+
+        this.scoreIndex = -1;
         this.entityDecoder.startEntity(
             this.xmlMode
                 ? DecodingMode.Strict
@@ -855,8 +879,92 @@ export default class Tokenizer {
         );
     }
 
+    /**
+     * Continue the custom `&score;` match at the current character.
+     *
+     * Resolves the entity either by emitting `+` when `score;` matched, or by
+     * handing the candidate to the regular decoder on a mismatch. A match
+     * that spans chunk boundaries resumes from the caller on the next chunk.
+     * @param indexInBuffer Index of the current character in the buffer.
+     */
+    private continueScoreEntity(indexInBuffer: number): void {
+        if (
+            this.buffer.charCodeAt(indexInBuffer) !==
+            Sequences.ScoreEntity[this.scoreIndex]
+        ) {
+            this.replayEntityAfterScoreMiss(indexInBuffer);
+            return;
+        }
+
+        this.scoreIndex += 1;
+
+        if (this.scoreIndex === Sequences.ScoreEntity.length) {
+            // The `&` plus `score;`; this.index is the `;`.
+            const consumed = this.index + 1 - this.entityStart;
+            this.state = this.baseState;
+            this.emitCodePoint(CharCodes.Plus, consumed);
+            this.scoreIndex = -1;
+        }
+    }
+
+    /**
+     * Feed a failed `&score;` candidate to the regular decoder.
+     *
+     * The decoder never saw the characters that matched `score;`, so replay
+     * them together with the remaining input. The matched prefix is exactly
+     * the start of `Sequences.ScoreEntity`, which lets it be rebuilt even
+     * when the match crossed a chunk boundary.
+     * @param indexInBuffer Index of the current (mismatching) character.
+     */
+    private replayEntityAfterScoreMiss(indexInBuffer: number): void {
+        const matched = this.scoreIndex;
+        this.scoreIndex = -1;
+
+        /*
+         * The decoder never saw the intercepted prefix, and it may also be
+         * resuming from `EntityStart` across a chunk boundary. Replaying the
+         * prefix plus the remaining input keeps the decoder's view identical
+         * to a run without interception.
+         */
+        let input = this.buffer;
+        let offset = indexInBuffer;
+        if (matched > 0) {
+            let prefix = "";
+            for (let index = 0; index < matched; index++) {
+                prefix += String.fromCharCode(Sequences.ScoreEntity[index]);
+            }
+            input = prefix + this.buffer.slice(indexInBuffer);
+            offset = 0;
+        }
+
+        const length = this.entityDecoder.write(input, offset);
+
+        if (length >= 0) {
+            this.state = this.baseState;
+
+            if (length === 0) {
+                this.index -= 1;
+            }
+        } else if (
+            indexInBuffer < this.buffer.length &&
+            this.buffer.charCodeAt(indexInBuffer) === CharCodes.Amp
+        ) {
+            this.state = this.baseState;
+            this.index -= 1;
+        } else {
+            // Mark buffer as consumed.
+            this.index = this.offset + this.buffer.length - 1;
+        }
+    }
+
     private stateInEntity(): void {
         const indexInBuffer = this.index - this.offset;
+
+        if (this.scoreIndex >= 0) {
+            this.continueScoreEntity(indexInBuffer);
+            return;
+        }
+
         const length = this.entityDecoder.write(this.buffer, indexInBuffer);
 
         // If `length` is positive, we are done with the entity.
@@ -1186,6 +1294,7 @@ export default class Tokenizer {
         this.running = true;
         this.finished = false;
         this.offset = 0;
+        this.scoreIndex = -1;
     }
 
     write(chunk: string): void {
